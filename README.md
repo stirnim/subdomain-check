@@ -1,85 +1,71 @@
 # subdomain-check
 
-Takes a plain list of hostnames and finds the dangling ones — names whose
-DNS configuration points at something that no longer exists. A name that no
-longer resolves the way it was set up is a security risk: whoever can register
-or claim the missing target can hijack the traffic or trust the name directs
-to it (dangling-DNS / takeover).
+Takes a plain list of hostnames and reports the dangling ones, meaning names
+whose DNS still points at a target that no longer exists. Whoever can register
+or claim that missing target can hijack the traffic and the trust attached to
+the name (dangling DNS / subdomain takeover).
 
 This is the **offensive** counterpart to
-[hostname-check](https://github.com/stirnim/hostname-check). It takes the
-attacker's view: it works from a flat list of hostnames you already have —
-for example output from a passive-DNS feed, a CT-log scrape, an inventory
-export or a `dig`/zone dump — without any access to the zone, and inspects
-what the resolver actually returns for each name to find takeover candidates.
+[hostname-check](https://github.com/stirnim/hostname-check). It needs no access
+to the zone: it works from any flat list of names you already have (passive DNS
+feed, CT log scrape, inventory export, `dig` output, zone dump) and judges each
+name by what the resolver returns. The **defensive** variant is
+[hostname-check](https://github.com/stirnim/hostname-check), which walks a zone
+you control (AXFR or zone file) and flags dangling and mistyped references from
+the inside.
 
-For the **defensive** variant, look at
-[hostname-check](https://github.com/stirnim/hostname-check): given a zone you
-control (via AXFR or a zone file) it walks every record and flags the dangling
-and mistyped references from the inside, before an attacker can.
-
-For background on the attack this exploits — how dangling subdomains let an
-attacker break DMARC, TLS certificate validation and other controls — see the
-talk *Breaking Security Controls Using Subdomain Hijacking* (Daniel Stirnimann,
-BSides Zürich 2017,
+Background on the attack: *Breaking Security Controls Using Subdomain
+Hijacking* (Daniel Stirnimann, BSides Zürich 2017,
 [slides](https://bsideszh.ch/wp-content/uploads/2017/10/bsideszh-Daniel.pdf)).
 
-## What it checks
+## What it reports
 
-Every unique name is resolved with a `qtype A` query against a recursive
-resolver, and the response is classified:
+Every unique name gets one `A` query against a recursive resolver. Two
+responses are reported as findings:
 
- * **Dangling CNAME** — the resolver returns `NXDOMAIN`, but the answer section
-   still contains a `CNAME`. The source name is live and configured; only its
-   target no longer exists. (Per RFC 6604 the `NXDOMAIN` refers to the final
-   name in the chain.)
- * **Dangling NS** — the resolver returns `SERVFAIL` carrying Extended DNS
-   Error **22 (No Reachable Authority)**. That means the name is a delegation
-   whose authoritative name servers can no longer be reached — a lame
-   delegation, and a prime takeover candidate.
+ * **Dangling CNAME**: `NXDOMAIN` with a `CNAME` still in the answer section.
+   The name itself is live and configured, only its target is gone. (Per
+   RFC 6604 the `NXDOMAIN` refers to the last name in the chain.)
+ * **Dangling NS**: `SERVFAIL` carrying Extended DNS Error
+   **22 (No Reachable Authority)**. The name is a delegation whose
+   authoritative name servers are unreachable, so a lame delegation and a
+   prime takeover candidate.
 
-Only those two verdicts are reported — they are the actual security signal.
-Everything else is treated as noise and shown only with verbose mode: a
-plain `NXDOMAIN` (no answer section) is almost always a historical name from
-passive DNS that simply no longer exists and carries no takeover risk, and
-other `SERVFAIL`s (with their EDE text), timeouts and odd rcodes are
-resolution noise rather than findings.
+Everything else is noise and only shown with `-v`. A plain `NXDOMAIN` without
+an answer section is usually just a historical passive-DNS name with no
+takeover risk; other `SERVFAIL`s (with their EDE text), timeouts and odd rcodes
+are resolution failures, not findings.
 
-Because the dangling-NS detection relies on Extended DNS Errors, the resolver
-must support EDE. The default resolver is therefore **1.1.1.1** (Cloudflare),
-which does. Lookups are issued concurrently via dnspython's async interface.
+Dangling-NS detection depends on Extended DNS Errors, so the resolver must
+support EDE. The default is **1.1.1.1** (Cloudflare), which does. Lookups run
+concurrently via dnspython's async interface.
 
-## Input format and deduplication
+## Input format
 
-The input file has one entry per line. Each line may be either:
+One entry per line, either:
 
- * a bare hostname — `www.example.com` (with or without a trailing dot), or
- * a DNS resource record — `www  3600  IN  A  192.0.2.1`, in which case only
-   the **owner name** (the first field) is used.
+ * a bare hostname, `www.example.com` (trailing dot optional), or
+ * a DNS resource record, `www 3600 IN A 192.0.2.1`, of which only the
+   **owner name** (first field) is used.
 
-Lines beginning with `;`, `#` or `$` (zone-file directives), blank lines, and
-lines that start with whitespace (zone-file owner-inheritance, which cannot be
-resolved out of context) are ignored. A `;` also ends an inline comment.
+Ignored: blank lines, `$` directives, `;` and `#` comments (also inline), and
+lines starting with whitespace, since zone-file owner inheritance cannot be
+resolved out of context.
 
-Every name is canonicalized to a lowercase, absolute FQDN before checking, so
-that names written in different forms deduplicate correctly:
+Names are canonicalized to lowercase absolute FQDNs, so different spellings of
+the same name are checked only once:
 
- * an absolute name (trailing dot) is taken as-is;
- * a relative name is qualified with `--origin` — unless it already ends in the
+ * absolute names (trailing dot) are taken as-is;
+ * relative names are qualified with `--origin`, unless they already end in the
    origin, so `www` and `www.example.com` both collapse to
-   `www.example.com.` rather than the latter doubling up to
+   `www.example.com.` instead of the latter becoming
    `www.example.com.example.com.`;
- * without `--origin`, a relative name is simply made absolute as written.
-
-A name listed more than once — or once as a hostname and once as an RR owner —
-is checked only once.
+ * without `--origin`, a relative name is just made absolute as written.
 
 ## Requirements
 
  * [Python](https://www.python.org/) >= 3.9
  * [dnspython](https://www.dnspython.org/) >= 2.3 (for EDE support)
-
-Install the dependencies, ideally into a virtualenv:
 
 ```sh
 pip install -r requirements.txt
@@ -110,9 +96,12 @@ Example:
 subdomain-check hostnames.txt -o example.com
 ```
 
-## Tests
+```
+Dangling CNAME for shop.example.com.: target does not exist (NXDOMAIN; shop.example.com. -> example.myshopify.com.)
+Dangling NS for old.example.com.: authorities unreachable (SERVFAIL; EDE 22 No Reachable Authority)
+```
 
-Install the development dependencies and run the suite with pytest:
+## Tests
 
 ```sh
 pip install -r requirements-dev.txt
